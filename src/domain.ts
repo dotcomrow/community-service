@@ -36,6 +36,11 @@ export class IntegrationUnavailableError extends Error {
   constructor(message = "community_integration_not_configured") { super(message); }
 }
 
+export class CommunityIdentityError extends Error {
+  readonly statusCode = 422;
+  constructor(message = "community_identity_cannot_be_mapped") { super(message); }
+}
+
 export class DisabledCommunityGateway implements CommunityGateway {
   async readiness() { return { ready: true, reason: "discourse_adapter_disabled_for_review" }; }
   async listCategories(): Promise<never> { throw new IntegrationUnavailableError(); }
