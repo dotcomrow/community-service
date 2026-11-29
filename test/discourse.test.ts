@@ -61,6 +61,21 @@ test("maps an existing OIDC identity and creates a topic as that member", async 
   });
 });
 
+test("reuses an account linked to the current OIDC subject when the stable identity is not mapped", async () => {
+  const { instance, requests } = gateway({
+    "GET /u/by-external/oidc/identity-1.json": { status: 404 },
+    "/u/by-external/oidc/subject-1.json": { user: { username: "legacy_oidc_member" } },
+    "GET /t/external_id/sc-4746b5098885182b697bd707ff03247d51961ac0": { status: 404 },
+    "POST /posts.json": { id: 41, topic_id: 19, username: "legacy_oidc_member" },
+    "/t/19.json": { id: 19, title: "A useful title", excerpt: "A sufficiently long topic body.", category_id: 4, posts_count: 1, last_posted_at: "2026-11-29T12:00:00Z" },
+  });
+  const result = await instance.createTopic(identity, { categoryId: "4", title: "A useful title", body: "A sufficiently long topic body." }, "request-key-123", "production");
+  assert.equal(result.topic.id, "19");
+  assert.equal(requests.some((request) => request.url.endsWith("/users.json")), false);
+  const create = requests.find((request) => request.method === "POST" && request.url.endsWith("/posts.json"));
+  assert.equal(create?.headers.get("api-username"), "legacy_oidc_member");
+});
+
 test("provisions a passwordless Discourse member linked to OIDC on first post", async () => {
   let lookups = 0;
   const { requests } = gateway({
@@ -76,6 +91,9 @@ test("provisions a passwordless Discourse member linked to OIDC on first post", 
       lookups += 1;
       const body = lookups === 1 ? {} : { user: { username: "sun_member" } };
       return new Response(JSON.stringify(body), { status: lookups === 1 ? 404 : 200 });
+    }
+    if (url.endsWith("/u/by-external/oidc/subject-1.json")) {
+      return new Response("{}", { status: 404 });
     }
     const path = url.replace("http://discourse.test", "");
     const response = path === "/users.json" ? { success: true, user_id: 12 }
