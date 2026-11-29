@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import type { z } from "zod";
 import {
+  CommunityIdentityError,
   IntegrationUnavailableError,
   type CommunityGateway,
   type CommunityIdentity,
@@ -46,6 +48,25 @@ function topicSummary(value: unknown): CommunityTopicSummary {
   };
 }
 
+function communityPost(value: unknown): CommunityPost {
+  const post = record(value);
+  return {
+    id: String(post.id ?? ""),
+    authorName: text(post.name, text(post.username, "Community member")),
+    bodyHtml: text(post.cooked),
+    createdAt: text(post.created_at, new Date(0).toISOString()),
+    updatedAt: text(post.updated_at) || null,
+  };
+}
+
+function discourseUsername(identity: CommunityIdentity): string {
+  return `sun_${createHash("sha256").update(identity.userId).digest("hex").slice(0, 12)}`;
+}
+
+function topicExternalId(identity: CommunityIdentity, idempotencyKey: string): string {
+  return `sc-${createHash("sha256").update(`${identity.userId}:${idempotencyKey}`).digest("hex").slice(0, 40)}`;
+}
+
 export class DiscourseCommunityGateway implements CommunityGateway {
   constructor(private readonly options: {
     baseUrl: string;
@@ -55,23 +76,33 @@ export class DiscourseCommunityGateway implements CommunityGateway {
     fetchImpl?: typeof fetch;
   }) {}
 
-  private async request(path: string): Promise<JsonRecord> {
+  private async request(path: string, options: {
+    method?: "GET" | "POST";
+    body?: JsonRecord;
+    apiUsername?: string;
+    allowStatuses?: number[];
+  } = {}): Promise<{ status: number; payload: JsonRecord }> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.options.timeoutMs);
     try {
       const response = await (this.options.fetchImpl ?? fetch)(`${this.options.baseUrl}${path}`, {
+        method: options.method ?? "GET",
         headers: {
           Accept: "application/json",
+          ...(options.body ? { "Content-Type": "application/json" } : {}),
           "Api-Key": this.options.apiKey,
-          "Api-Username": this.options.apiUsername,
+          "Api-Username": options.apiUsername ?? this.options.apiUsername,
         },
+        body: options.body ? JSON.stringify(options.body) : undefined,
         signal: controller.signal,
       });
       const body = await response.text();
       let payload: unknown = {};
       try { payload = body ? JSON.parse(body) : {}; } catch { payload = {}; }
-      if (!response.ok) throw new IntegrationUnavailableError(`discourse_http_${response.status}`);
-      return record(payload);
+      if (!response.ok && !options.allowStatuses?.includes(response.status)) {
+        throw new IntegrationUnavailableError(`discourse_http_${response.status}`);
+      }
+      return { status: response.status, payload: record(payload) };
     } catch (error) {
       if (error instanceof IntegrationUnavailableError) throw error;
       throw new IntegrationUnavailableError(error instanceof Error && error.name === "AbortError" ? "discourse_timeout" : "discourse_unavailable");
@@ -90,7 +121,7 @@ export class DiscourseCommunityGateway implements CommunityGateway {
   }
 
   async listCategories(_identity: CommunityIdentity) {
-    const payload = await this.request("/categories.json?include_subcategories=true");
+    const { payload } = await this.request("/categories.json?include_subcategories=true");
     const categories = list(record(payload.category_list).categories).map((value) => {
       const category = record(value);
       return {
@@ -104,7 +135,7 @@ export class DiscourseCommunityGateway implements CommunityGateway {
   }
 
   async listTopics(_identity: CommunityIdentity, query: z.infer<typeof listTopicsQuery>) {
-    const payload = await this.request(`/latest.json?page=${query.page - 1}`);
+    const { payload } = await this.request(`/latest.json?page=${query.page - 1}`);
     let topics = list(record(payload.topic_list).topics).map(topicSummary).filter((topic) => topic.id);
     if (query.categoryId) topics = topics.filter((topic) => topic.categoryId === query.categoryId);
     if (query.q) {
@@ -115,27 +146,84 @@ export class DiscourseCommunityGateway implements CommunityGateway {
   }
 
   async getTopic(_identity: CommunityIdentity, id: string) {
-    const payload = await this.request(`/t/${encodeURIComponent(id)}.json`);
+    const { payload } = await this.request(`/t/${encodeURIComponent(id)}.json`);
     const summary = topicSummary(payload);
-    const posts: CommunityPost[] = list(record(payload.post_stream).posts).map((value) => {
-      const post = record(value);
-      return {
-        id: String(post.id ?? ""),
-        authorName: text(post.name, text(post.username, "Community member")),
-        bodyHtml: text(post.cooked),
-        createdAt: text(post.created_at, new Date(0).toISOString()),
-        updatedAt: text(post.updated_at) || null,
-      };
-    }).filter((post) => post.id);
+    const posts: CommunityPost[] = list(record(payload.post_stream).posts).map(communityPost).filter((post) => post.id);
     const topic: CommunityTopic = { ...summary, posts };
     return { topic };
   }
 
-  async createTopic(_identity: CommunityIdentity, _input: z.infer<typeof createTopicInput>, _idempotencyKey: string): Promise<never> {
-    throw new IntegrationUnavailableError("community_writes_require_identity_mapping");
+  private async mappedUsername(identity: CommunityIdentity): Promise<string> {
+    const lookupPath = `/u/by-external/oidc/${encodeURIComponent(identity.userId)}.json`;
+    const lookup = await this.request(lookupPath, { allowStatuses: [404] });
+    if (lookup.status === 200) {
+      const user = record(lookup.payload.user);
+      const username = text(user.username, text(lookup.payload.username));
+      if (username) return username;
+      throw new IntegrationUnavailableError("discourse_identity_response_invalid");
+    }
+
+    if (!identity.email) throw new CommunityIdentityError("community_identity_email_required");
+    const username = discourseUsername(identity);
+    const created = await this.request("/users.json", {
+      method: "POST",
+      body: {
+        name: identity.displayName || identity.email.split("@")[0] || "Suncoast member",
+        email: identity.email,
+        username,
+        active: true,
+        approved: true,
+        external_ids: { oidc: identity.userId },
+      },
+      allowStatuses: [400, 409, 422],
+    });
+    if (created.status === 200) {
+      const resolved = await this.request(lookupPath, { allowStatuses: [404] });
+      const resolvedUser = record(resolved.payload.user);
+      const resolvedUsername = text(resolvedUser.username, text(resolved.payload.username, username));
+      if (resolved.status === 200 && resolvedUsername) return resolvedUsername;
+    }
+
+    // A concurrent request may have completed the same first-login mapping.
+    const raced = await this.request(lookupPath, { allowStatuses: [404] });
+    const racedUser = record(raced.payload.user);
+    const racedUsername = text(racedUser.username, text(raced.payload.username));
+    if (raced.status === 200 && racedUsername) return racedUsername;
+    throw new IntegrationUnavailableError(`discourse_identity_mapping_http_${created.status}`);
   }
 
-  async createReply(_identity: CommunityIdentity, _id: string, _input: z.infer<typeof createReplyInput>, _idempotencyKey: string): Promise<never> {
-    throw new IntegrationUnavailableError("community_writes_require_identity_mapping");
+  private async topicByExternalId(externalId: string): Promise<CommunityTopicSummary | null> {
+    const response = await this.request(`/t/external_id/${encodeURIComponent(externalId)}`, { allowStatuses: [404] });
+    if (response.status === 404) return null;
+    return topicSummary(response.payload);
+  }
+
+  async createTopic(identity: CommunityIdentity, input: z.infer<typeof createTopicInput>, idempotencyKey: string) {
+    const username = await this.mappedUsername(identity);
+    const externalId = topicExternalId(identity, idempotencyKey);
+    const existing = await this.topicByExternalId(externalId);
+    if (existing) return { topic: existing };
+
+    const { payload } = await this.request("/posts.json", {
+      method: "POST",
+      apiUsername: username,
+      body: { title: input.title, raw: input.body, category: Number(input.categoryId), external_id: externalId },
+    });
+    const topicId = String(payload.topic_id ?? record(payload.topic).id ?? "");
+    if (!topicId) throw new IntegrationUnavailableError("discourse_topic_response_invalid");
+    const { payload: topicPayload } = await this.request(`/t/${encodeURIComponent(topicId)}.json`, { apiUsername: username });
+    return { topic: topicSummary(topicPayload) };
+  }
+
+  async createReply(identity: CommunityIdentity, id: string, input: z.infer<typeof createReplyInput>, _idempotencyKey: string) {
+    const username = await this.mappedUsername(identity);
+    const { payload } = await this.request("/posts.json", {
+      method: "POST",
+      apiUsername: username,
+      body: { raw: input.body, topic_id: Number(id) },
+    });
+    const post = communityPost(payload);
+    if (!post.id) throw new IntegrationUnavailableError("discourse_reply_response_invalid");
+    return { post };
   }
 }
