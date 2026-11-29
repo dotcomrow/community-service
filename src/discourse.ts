@@ -2,10 +2,12 @@ import { createHash } from "node:crypto";
 import type { z } from "zod";
 import {
   CommunityIdentityError,
+  CommunityNotFoundError,
   IntegrationUnavailableError,
   type CommunityGateway,
   type CommunityIdentity,
   type CommunityPost,
+  type CommunityScope,
   type CommunityTopic,
   type CommunityTopicSummary,
   type createReplyInput,
@@ -48,6 +50,17 @@ function topicSummary(value: unknown): CommunityTopicSummary {
   };
 }
 
+function topicTagNames(value: unknown): string[] {
+  return list(record(value).tags)
+    .map((tag) => typeof tag === "string" ? tag.trim().toLowerCase() : text(record(tag).name).toLowerCase())
+    .filter(Boolean);
+}
+
+function topicMatchesScope(value: unknown, scope: CommunityScope): boolean {
+  const isPreview = topicTagNames(value).includes("preview");
+  return scope === "preview" ? isPreview : !isPreview;
+}
+
 function communityPost(value: unknown): CommunityPost {
   const post = record(value);
   return {
@@ -63,8 +76,8 @@ function discourseUsername(identity: CommunityIdentity): string {
   return `sun_${createHash("sha256").update(identity.userId).digest("hex").slice(0, 12)}`;
 }
 
-function topicExternalId(identity: CommunityIdentity, idempotencyKey: string): string {
-  return `sc-${createHash("sha256").update(`${identity.userId}:${idempotencyKey}`).digest("hex").slice(0, 40)}`;
+function topicExternalId(identity: CommunityIdentity, idempotencyKey: string, scope: CommunityScope): string {
+  return `sc-${createHash("sha256").update(`${identity.userId}:${scope}:${idempotencyKey}`).digest("hex").slice(0, 40)}`;
 }
 
 export class DiscourseCommunityGateway implements CommunityGateway {
@@ -120,7 +133,7 @@ export class DiscourseCommunityGateway implements CommunityGateway {
     }
   }
 
-  async listCategories(_identity: CommunityIdentity) {
+  async listCategories(_identity: CommunityIdentity, _scope: CommunityScope) {
     const { payload } = await this.request("/categories.json?include_subcategories=true");
     const categories = list(record(payload.category_list).categories).map((value) => {
       const category = record(value);
@@ -134,9 +147,12 @@ export class DiscourseCommunityGateway implements CommunityGateway {
     return { categories };
   }
 
-  async listTopics(_identity: CommunityIdentity, query: z.infer<typeof listTopicsQuery>) {
+  async listTopics(_identity: CommunityIdentity, query: z.infer<typeof listTopicsQuery>, scope: CommunityScope) {
     const { payload } = await this.request(`/latest.json?page=${query.page - 1}`);
-    let topics = list(record(payload.topic_list).topics).map(topicSummary).filter((topic) => topic.id);
+    let topics = list(record(payload.topic_list).topics)
+      .filter((topic) => topicMatchesScope(topic, scope))
+      .map(topicSummary)
+      .filter((topic) => topic.id);
     if (query.categoryId) topics = topics.filter((topic) => topic.categoryId === query.categoryId);
     if (query.q) {
       const needle = query.q.toLowerCase();
@@ -145,8 +161,9 @@ export class DiscourseCommunityGateway implements CommunityGateway {
     return { topics, page: query.page, hasMore: Boolean(record(payload.topic_list).more_topics_url) };
   }
 
-  async getTopic(_identity: CommunityIdentity, id: string) {
+  async getTopic(_identity: CommunityIdentity, id: string, scope: CommunityScope) {
     const { payload } = await this.request(`/t/${encodeURIComponent(id)}.json`);
+    if (!topicMatchesScope(payload, scope)) throw new CommunityNotFoundError();
     const summary = topicSummary(payload);
     const posts: CommunityPost[] = list(record(payload.post_stream).posts).map(communityPost).filter((post) => post.id);
     const topic: CommunityTopic = { ...summary, posts };
@@ -192,30 +209,39 @@ export class DiscourseCommunityGateway implements CommunityGateway {
     throw new IntegrationUnavailableError(`discourse_identity_mapping_http_${created.status}`);
   }
 
-  private async topicByExternalId(externalId: string): Promise<CommunityTopicSummary | null> {
+  private async topicByExternalId(externalId: string, scope: CommunityScope): Promise<CommunityTopicSummary | null> {
     const response = await this.request(`/t/external_id/${encodeURIComponent(externalId)}`, { allowStatuses: [404] });
     if (response.status === 404) return null;
+    if (!topicMatchesScope(response.payload, scope)) throw new CommunityNotFoundError();
     return topicSummary(response.payload);
   }
 
-  async createTopic(identity: CommunityIdentity, input: z.infer<typeof createTopicInput>, idempotencyKey: string) {
+  async createTopic(identity: CommunityIdentity, input: z.infer<typeof createTopicInput>, idempotencyKey: string, scope: CommunityScope) {
     const username = await this.mappedUsername(identity);
-    const externalId = topicExternalId(identity, idempotencyKey);
-    const existing = await this.topicByExternalId(externalId);
+    const externalId = topicExternalId(identity, idempotencyKey, scope);
+    const existing = await this.topicByExternalId(externalId, scope);
     if (existing) return { topic: existing };
 
     const { payload } = await this.request("/posts.json", {
       method: "POST",
       apiUsername: username,
-      body: { title: input.title, raw: input.body, category: Number(input.categoryId), external_id: externalId },
+      body: {
+        title: input.title,
+        raw: input.body,
+        category: Number(input.categoryId),
+        external_id: externalId,
+        ...(scope === "preview" ? { tags: ["preview"] } : {}),
+      },
     });
     const topicId = String(payload.topic_id ?? record(payload.topic).id ?? "");
     if (!topicId) throw new IntegrationUnavailableError("discourse_topic_response_invalid");
     const { payload: topicPayload } = await this.request(`/t/${encodeURIComponent(topicId)}.json`, { apiUsername: username });
+    if (!topicMatchesScope(topicPayload, scope)) throw new IntegrationUnavailableError("discourse_topic_scope_invalid");
     return { topic: topicSummary(topicPayload) };
   }
 
-  async createReply(identity: CommunityIdentity, id: string, input: z.infer<typeof createReplyInput>, _idempotencyKey: string) {
+  async createReply(identity: CommunityIdentity, id: string, input: z.infer<typeof createReplyInput>, _idempotencyKey: string, scope: CommunityScope) {
+    await this.getTopic(identity, id, scope);
     const username = await this.mappedUsername(identity);
     const { payload } = await this.request("/posts.json", {
       method: "POST",

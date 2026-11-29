@@ -3,12 +3,13 @@ import test from "node:test";
 import express from "express";
 import request from "supertest";
 import { createApp } from "../src/app.js";
-import type { CommunityGateway, CommunityIdentity } from "../src/domain.js";
+import type { CommunityGateway, CommunityIdentity, CommunityScope } from "../src/domain.js";
 
 const identity: CommunityIdentity = { userId: "google:123", subject: "keycloak-subject", issuer: "https://identity.example/realms/external" };
 class FakeGateway implements CommunityGateway {
+  receivedScope: CommunityScope | null = null;
   async readiness() { return { ready: true }; }
-  async listCategories(received: CommunityIdentity) { assert.equal(received.userId, identity.userId); return { categories: [{ id: "1", name: "General", description: null, topicCount: 0 }] }; }
+  async listCategories(received: CommunityIdentity, scope: CommunityScope) { assert.equal(received.userId, identity.userId); this.receivedScope = scope; return { categories: [{ id: "1", name: "General", description: null, topicCount: 0 }] }; }
   async listTopics(_identity: CommunityIdentity, query: { categoryId?: string; q?: string; page: number }) { return { topics: [], page: query.page, hasMore: false }; }
   async getTopic(): Promise<never> { throw new Error("not used"); }
   async createTopic(): Promise<never> { throw new Error("not used"); }
@@ -26,13 +27,21 @@ test("requires authentication for every community route", async () => {
 });
 
 test("passes only verified identity context to the gateway", async () => {
-  const app = createApp({ gateway: new FakeGateway(), authenticate: authenticated, openApiSpec: {} });
-  const response = await request(app).get("/v1/categories");
+  const gateway = new FakeGateway();
+  const app = createApp({ gateway, authenticate: authenticated, openApiSpec: {} });
+  const response = await request(app).get("/v1/categories").set("X-Suncoast-Release-Channel", "preview");
   assert.equal(response.status, 200);
   assert.equal(response.body.categories[0].name, "General");
+  assert.equal(gateway.receivedScope, "preview");
 });
 
 test("validates topic query parameters", async () => {
   const app = createApp({ gateway: new FakeGateway(), authenticate: authenticated, openApiSpec: {} });
-  assert.equal((await request(app).get("/v1/topics?page=0")).status, 400);
+  assert.equal((await request(app).get("/v1/topics?page=0").set("X-Suncoast-Release-Channel", "production")).status, 400);
+});
+
+test("requires a valid shell release channel", async () => {
+  const app = createApp({ gateway: new FakeGateway(), authenticate: authenticated, openApiSpec: {} });
+  assert.equal((await request(app).get("/v1/categories")).status, 400);
+  assert.equal((await request(app).get("/v1/categories").set("X-Suncoast-Release-Channel", "staging")).status, 400);
 });
