@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: community-service
+  namespace: discourse
+  labels:
+    app.kubernetes.io/name: community-service
+    app.kubernetes.io/part-of: suncoast-platform
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+    reloader.stakater.com/auto: "true"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: community-service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: community-service
+        app.kubernetes.io/part-of: suncoast-platform
+      annotations:
+        linkerd.io/inject: "enabled"
+    spec:
+      serviceAccountName: community-service
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: discourse-ghcr
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: api
+          image: ghcr.io/dotcomrow/community-service:latest
+          imagePullPolicy: Always
+          ports:
+            - { name: http, containerPort: 8080 }
+          envFrom:
+            - configMapRef: { name: community-service }
+          env:
+            - name: DISCOURSE_INTEGRATION_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: discourse-runtime
+                  key: DISCOURSE_INTEGRATION_API_KEY
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 20
+            timeoutSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
