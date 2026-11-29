@@ -170,14 +170,26 @@ export class DiscourseCommunityGateway implements CommunityGateway {
     return { topic };
   }
 
+  private async usernameByOidcIdentifier(identifier: string): Promise<string | null> {
+    const lookupPath = `/u/by-external/oidc/${encodeURIComponent(identifier)}.json`;
+    const lookup = await this.request(lookupPath, { allowStatuses: [404] });
+    if (lookup.status === 404) return null;
+    const user = record(lookup.payload.user);
+    const username = text(user.username, text(lookup.payload.username));
+    if (username) return username;
+    throw new IntegrationUnavailableError("discourse_identity_response_invalid");
+  }
+
   private async mappedUsername(identity: CommunityIdentity): Promise<string> {
     const lookupPath = `/u/by-external/oidc/${encodeURIComponent(identity.userId)}.json`;
-    const lookup = await this.request(lookupPath, { allowStatuses: [404] });
-    if (lookup.status === 200) {
-      const user = record(lookup.payload.user);
-      const username = text(user.username, text(lookup.payload.username));
-      if (username) return username;
-      throw new IntegrationUnavailableError("discourse_identity_response_invalid");
+    const stableUsername = await this.usernameByOidcIdentifier(identity.userId);
+    if (stableUsername) return stableUsername;
+
+    // Accounts created through Discourse's OIDC login before the stable
+    // Suncoast identity claim was adopted are associated with the token subject.
+    if (identity.subject !== identity.userId) {
+      const subjectUsername = await this.usernameByOidcIdentifier(identity.subject);
+      if (subjectUsername) return subjectUsername;
     }
 
     if (!identity.email) throw new CommunityIdentityError("community_identity_email_required");
