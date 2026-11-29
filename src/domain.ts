@@ -7,6 +7,7 @@ export type CommunityIdentity = {
   email?: string;
   displayName?: string;
 };
+export type CommunityScope = "preview" | "production";
 
 export type CommunityCategory = { id: string; name: string; description: string | null; topicCount: number };
 export type CommunityTopicSummary = { id: string; title: string; excerpt: string; categoryId: string; replyCount: number; updatedAt: string };
@@ -24,11 +25,11 @@ export const createReplyInput = z.object({ body: z.string().trim().min(2).max(20
 
 export interface CommunityGateway {
   readiness(): Promise<{ ready: boolean; reason?: string }>;
-  listCategories(identity: CommunityIdentity): Promise<{ categories: CommunityCategory[] }>;
-  listTopics(identity: CommunityIdentity, query: z.infer<typeof listTopicsQuery>): Promise<{ topics: CommunityTopicSummary[]; page: number; hasMore: boolean }>;
-  getTopic(identity: CommunityIdentity, id: string): Promise<{ topic: CommunityTopic }>;
-  createTopic(identity: CommunityIdentity, input: z.infer<typeof createTopicInput>, idempotencyKey: string): Promise<{ topic: CommunityTopicSummary }>;
-  createReply(identity: CommunityIdentity, id: string, input: z.infer<typeof createReplyInput>, idempotencyKey: string): Promise<{ post: CommunityPost }>;
+  listCategories(identity: CommunityIdentity, scope: CommunityScope): Promise<{ categories: CommunityCategory[] }>;
+  listTopics(identity: CommunityIdentity, query: z.infer<typeof listTopicsQuery>, scope: CommunityScope): Promise<{ topics: CommunityTopicSummary[]; page: number; hasMore: boolean }>;
+  getTopic(identity: CommunityIdentity, id: string, scope: CommunityScope): Promise<{ topic: CommunityTopic }>;
+  createTopic(identity: CommunityIdentity, input: z.infer<typeof createTopicInput>, idempotencyKey: string, scope: CommunityScope): Promise<{ topic: CommunityTopicSummary }>;
+  createReply(identity: CommunityIdentity, id: string, input: z.infer<typeof createReplyInput>, idempotencyKey: string, scope: CommunityScope): Promise<{ post: CommunityPost }>;
 }
 
 export class IntegrationUnavailableError extends Error {
@@ -39,6 +40,11 @@ export class IntegrationUnavailableError extends Error {
 export class CommunityIdentityError extends Error {
   readonly statusCode = 422;
   constructor(message = "community_identity_cannot_be_mapped") { super(message); }
+}
+
+export class CommunityNotFoundError extends Error {
+  readonly statusCode = 404;
+  constructor(message = "community_topic_not_found") { super(message); }
 }
 
 export class DisabledCommunityGateway implements CommunityGateway {
