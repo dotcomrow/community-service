@@ -115,7 +115,7 @@ export class DiscourseCommunityGateway implements CommunityGateway {
       if (!response.ok && !options.allowStatuses?.includes(response.status)) {
         throw new IntegrationUnavailableError(`discourse_http_${response.status}`);
       }
-      return { status: response.status, payload: record(payload) };
+      return { status: response.status, payload: Array.isArray(payload) ? { items: payload } : record(payload) };
     } catch (error) {
       if (error instanceof IntegrationUnavailableError) throw error;
       throw new IntegrationUnavailableError(error instanceof Error && error.name === "AbortError" ? "discourse_timeout" : "discourse_unavailable");
@@ -180,6 +180,19 @@ export class DiscourseCommunityGateway implements CommunityGateway {
     throw new IntegrationUnavailableError("discourse_identity_response_invalid");
   }
 
+  private async usernameByEmail(email: string): Promise<string | null> {
+    const normalizedEmail = email.trim().toLowerCase();
+    const { payload } = await this.request(`/admin/users/list/active.json?filter=${encodeURIComponent(email)}`);
+    const matches = list(payload.items ?? payload.users)
+      .map(record)
+      .filter((user) => text(user.email).toLowerCase() === normalizedEmail);
+    if (matches.length === 0) return null;
+    if (matches.length !== 1) throw new IntegrationUnavailableError("discourse_identity_email_ambiguous");
+    const username = text(matches[0]?.username);
+    if (username) return username;
+    throw new IntegrationUnavailableError("discourse_identity_response_invalid");
+  }
+
   private async mappedUsername(identity: CommunityIdentity): Promise<string> {
     const lookupPath = `/u/by-external/oidc/${encodeURIComponent(identity.userId)}.json`;
     const stableUsername = await this.usernameByOidcIdentifier(identity.userId);
@@ -193,6 +206,8 @@ export class DiscourseCommunityGateway implements CommunityGateway {
     }
 
     if (!identity.email) throw new CommunityIdentityError("community_identity_email_required");
+    const emailUsername = await this.usernameByEmail(identity.email);
+    if (emailUsername) return emailUsername;
     const username = discourseUsername(identity);
     const created = await this.request("/users.json", {
       method: "POST",
