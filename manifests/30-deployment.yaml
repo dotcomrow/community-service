@@ -21,7 +21,7 @@ spec:
         app.kubernetes.io/part-of: suncoast-platform
       annotations:
         linkerd.io/inject: "enabled"
-        platform.suncoast.systems/image-revision: "77ba9845a3a561949802279884aa356915736d7f"
+        platform.suncoast.systems/image-revision: "9c81abffe2611a375dbed3d2afd6591848ce0a1e"
     spec:
       serviceAccountName: community-service
       automountServiceAccountToken: false
