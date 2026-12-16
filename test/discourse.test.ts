@@ -28,14 +28,19 @@ function gateway(payloads: Record<string, TestResponse>) {
 }
 
 test("normalizes authenticated category and topic reads", async () => {
-  const { instance, requests } = gateway({
-    "/categories.json?include_subcategories=true": { category_list: { categories: [{ id: 4, name: "Platform", description_text: "Build together", topic_count: 2 }] } },
-    "/latest.json?page=0": { topic_list: { topics: [
-      { id: 9, title: "Welcome", excerpt: "<p>Hello community</p>", category_id: 4, posts_count: 3, last_posted_at: "2026-11-29T12:00:00Z", tags: [] },
+  const categoryResponse = { category_list: { categories: [{ id: 4, name: "Platform", description_text: "Build together", topic_count: 2 }] } };
+  const feed = { topic_list: { topics: [
+      { id: 9, title: "Welcome", excerpt: "<p>Hello community</p>", category_id: 4, posts_count: 3, last_posted_at: "2026-11-29T12:00:00Z", tags: ["production"] },
       { id: 10, title: "Preview", excerpt: "<p>Preview only</p>", category_id: 4, posts_count: 1, last_posted_at: "2026-11-29T13:00:00Z", tags: ["preview"] },
-    ] } },
+    { id: 11, title: "Unclassified", tags: [] },
+    { id: 12, title: "Conflicting labels", tags: ["preview", "production"] },
+  ] } };
+  const { instance, requests } = gateway({
+    "/categories.json?include_subcategories=true": categoryResponse,
+    "/tag/production/l/latest.json?page=0": feed,
+    "/tag/preview/l/latest.json?page=0": feed,
   });
-  assert.deepEqual(await instance.listCategories(identity, "production"), { categories: [{ id: "4", name: "Platform", description: "Build together", topicCount: 2 }] });
+  assert.deepEqual(await instance.listCategories(identity, "production"), { categories: [{ id: "4", name: "Platform", description: "Build together", topicCount: null }] });
   assert.deepEqual(await instance.listTopics(identity, { page: 1 }, "production"), { topics: [{ id: "9", title: "Welcome", excerpt: "Hello community", categoryId: "4", replyCount: 2, updatedAt: "2026-11-29T12:00:00Z" }], page: 1, hasMore: false });
   assert.deepEqual(await instance.listTopics(identity, { page: 1 }, "preview"), { topics: [{ id: "10", title: "Preview", excerpt: "Preview only", categoryId: "4", replyCount: 0, updatedAt: "2026-11-29T13:00:00Z" }], page: 1, hasMore: false });
   assert.equal(requests[0]?.headers.get("api-key"), "test-key");
@@ -47,7 +52,7 @@ test("maps an existing OIDC identity and creates a topic as that member", async 
     "/u/by-external/oidc/identity-1.json": { user: { username: "mapped_member" } },
     "GET /t/external_id/sc-4746b5098885182b697bd707ff03247d51961ac0": { status: 404 },
     "POST /posts.json": { id: 41, topic_id: 19, username: "mapped_member" },
-    "/t/19.json": { id: 19, title: "A useful title", excerpt: "A sufficiently long topic body.", category_id: 4, posts_count: 1, last_posted_at: "2026-11-29T12:00:00Z" },
+    "/t/19.json": { id: 19, title: "A useful title", excerpt: "A sufficiently long topic body.", category_id: 4, posts_count: 1, last_posted_at: "2026-11-29T12:00:00Z", tags: ["production"] },
   });
   const result = await instance.createTopic(identity, { categoryId: "4", title: "A useful title", body: "A sufficiently long topic body." }, "request-key-123", "production");
   assert.equal(result.topic.id, "19");
@@ -58,6 +63,7 @@ test("maps an existing OIDC identity and creates a topic as that member", async 
     raw: "A sufficiently long topic body.",
     category: 4,
     external_id: "sc-4746b5098885182b697bd707ff03247d51961ac0",
+    tags: ["production"],
   });
 });
 
@@ -67,7 +73,7 @@ test("reuses an account linked to the current OIDC subject when the stable ident
     "/u/by-external/oidc/subject-1.json": { user: { username: "legacy_oidc_member" } },
     "GET /t/external_id/sc-4746b5098885182b697bd707ff03247d51961ac0": { status: 404 },
     "POST /posts.json": { id: 41, topic_id: 19, username: "legacy_oidc_member" },
-    "/t/19.json": { id: 19, title: "A useful title", excerpt: "A sufficiently long topic body.", category_id: 4, posts_count: 1, last_posted_at: "2026-11-29T12:00:00Z" },
+    "/t/19.json": { id: 19, title: "A useful title", excerpt: "A sufficiently long topic body.", category_id: 4, posts_count: 1, last_posted_at: "2026-11-29T12:00:00Z", tags: ["production"] },
   });
   const result = await instance.createTopic(identity, { categoryId: "4", title: "A useful title", body: "A sufficiently long topic body." }, "request-key-123", "production");
   assert.equal(result.topic.id, "19");
@@ -86,7 +92,7 @@ test("reuses exactly one active Discourse account with the signed identity email
     ],
     "GET /t/external_id/sc-4746b5098885182b697bd707ff03247d51961ac0": { status: 404 },
     "POST /posts.json": { id: 41, topic_id: 19, username: "administrator" },
-    "/t/19.json": { id: 19, title: "A useful title", excerpt: "A sufficiently long topic body.", category_id: 4, posts_count: 1, last_posted_at: "2026-11-29T12:00:00Z" },
+    "/t/19.json": { id: 19, title: "A useful title", excerpt: "A sufficiently long topic body.", category_id: 4, posts_count: 1, last_posted_at: "2026-11-29T12:00:00Z", tags: ["production"] },
   });
   const result = await instance.createTopic({ ...identity, email: "Administrator@suncoast.systems" }, { categoryId: "4", title: "A useful title", body: "A sufficiently long topic body." }, "request-key-123", "production");
   assert.equal(result.topic.id, "19");
@@ -102,7 +108,7 @@ test("provisions a passwordless Discourse member linked to OIDC on first post", 
     "POST /users.json": { success: true, user_id: 12 },
     "GET /t/external_id/sc-4746b5098885182b697bd707ff03247d51961ac0": { status: 404 },
     "POST /posts.json": { id: 41, topic_id: 19, username: "sun_member" },
-    "/t/19.json": { id: 19, title: "A useful title", category_id: 4, posts_count: 1, last_posted_at: "2026-11-29T12:00:00Z" },
+    "/t/19.json": { id: 19, title: "A useful title", category_id: 4, posts_count: 1, last_posted_at: "2026-11-29T12:00:00Z", tags: ["production"] },
   });
   const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -121,7 +127,7 @@ test("provisions a passwordless Discourse member linked to OIDC on first post", 
     const response = path === "/users.json" ? { success: true, user_id: 12 }
       : path.startsWith("/t/external_id/") ? {}
       : path === "/posts.json" ? { id: 41, topic_id: 19 }
-      : { id: 19, title: "A useful title", category_id: 4, posts_count: 1, last_posted_at: "2026-11-29T12:00:00Z" };
+      : { id: 19, title: "A useful title", category_id: 4, posts_count: 1, last_posted_at: "2026-11-29T12:00:00Z", tags: ["production"] };
     const status = path.startsWith("/t/external_id/") ? 404 : 200;
     requests.push({ url, method: init?.method ?? "GET", headers: new Headers(init?.headers), body: init?.body ? JSON.parse(String(init.body)) : undefined });
     return new Response(JSON.stringify(response), { status });
@@ -142,7 +148,7 @@ test("provisions a passwordless Discourse member linked to OIDC on first post", 
 
 test("creates replies as the mapped OIDC member", async () => {
   const { instance, requests } = gateway({
-    "/t/19.json": { id: 19, title: "A useful title", category_id: 4, posts_count: 1, tags: [], post_stream: { posts: [] } },
+    "/t/19.json": { id: 19, title: "A useful title", category_id: 4, posts_count: 1, tags: ["production"], post_stream: { posts: [] } },
     "/u/by-external/oidc/identity-1.json": { user: { username: "mapped_member" } },
     "POST /posts.json": { id: 42, username: "mapped_member", name: "Member Name", cooked: "<p>Thanks</p>", created_at: "2026-11-29T12:30:00Z" },
   });
@@ -171,4 +177,46 @@ test("tags preview topics and keeps them out of the production scope", async () 
     tags: ["preview"],
   });
   await assert.rejects(() => instance.getTopic(identity, "29", "production"), /community_topic_not_found/);
+});
+
+test("does not expose or accept replies on unclassified or conflicting topics", async () => {
+  const { instance, requests } = gateway({
+    "/t/37.json": { id: 37, tags: [] },
+    "/t/38.json": { id: 38, tags: ["preview", "production"] },
+  });
+  for (const scope of ["preview", "production"] as const) {
+    for (const id of ["37", "38"]) {
+      await assert.rejects(() => instance.getTopic(identity, id, scope), /community_topic_not_found/);
+      await assert.rejects(() => instance.createReply(identity, id, { body: "A test reply" }, "reply-key-123", scope), /community_topic_not_found/);
+    }
+  }
+  assert(requests.every((request) => request.method === "GET"));
+});
+
+test("provisions the environment tags before creating a topic if the production tag is missing", async () => {
+  const requests: Array<{ path: string; method: string; body?: unknown }> = [];
+  let initialized = false;
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const path = String(input).replace("http://discourse.test", "");
+    const method = init?.method ?? "GET";
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    requests.push({ path, method, body });
+    if (path === "/tag/production.json") return Response.json({}, { status: initialized ? 200 : 404 });
+    if (path === "/tag_groups.json" && method === "POST") {
+      initialized = true;
+      return Response.json({ tag_group: { id: 7 } });
+    }
+    if (path === "/tag_groups.json") return Response.json({ tag_groups: [] });
+    if (path.includes("by-external")) return Response.json({ user: { username: "mapped_member" } });
+    if (path.startsWith("/t/external_id/")) return Response.json({}, { status: 404 });
+    if (path === "/posts.json") return Response.json({ topic_id: 42 });
+    return Response.json({ id: 42, tags: ["production"] });
+  };
+  const instance = new DiscourseCommunityGateway({ baseUrl: "http://discourse.test", apiKey: "test-key", apiUsername: "administrator", timeoutMs: 1000, fetchImpl });
+  const result = await instance.createTopic(identity, { categoryId: "4", title: "A useful title", body: "A sufficiently long topic body." }, "request-key-123", "production");
+  assert.equal(result.topic.id, "42");
+  const writes = requests.filter((request) => request.method === "POST");
+  assert.equal(writes[0]?.path, "/tag_groups.json");
+  assert.deepEqual(writes[0]?.body, { tag_group: { name: "Suncoast environments", tag_names: ["preview", "production"], one_per_topic: true } });
+  assert.equal(writes[1]?.path, "/posts.json");
 });

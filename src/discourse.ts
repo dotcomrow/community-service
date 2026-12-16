@@ -57,8 +57,8 @@ function topicTagNames(value: unknown): string[] {
 }
 
 function topicMatchesScope(value: unknown, scope: CommunityScope): boolean {
-  const isPreview = topicTagNames(value).includes("preview");
-  return scope === "preview" ? isPreview : !isPreview;
+  const tags = topicTagNames(value);
+  return tags.includes(scope) && !tags.includes(scope === "preview" ? "production" : "preview");
 }
 
 function communityPost(value: unknown): CommunityPost {
@@ -81,6 +81,8 @@ function topicExternalId(identity: CommunityIdentity, idempotencyKey: string, sc
 }
 
 export class DiscourseCommunityGateway implements CommunityGateway {
+  private tagSetup?: Promise<void>;
+
   constructor(private readonly options: {
     baseUrl: string;
     apiKey: string;
@@ -90,7 +92,7 @@ export class DiscourseCommunityGateway implements CommunityGateway {
   }) {}
 
   private async request(path: string, options: {
-    method?: "GET" | "POST";
+    method?: "GET" | "POST" | "PUT";
     body?: JsonRecord;
     apiUsername?: string;
     allowStatuses?: number[];
@@ -141,14 +143,14 @@ export class DiscourseCommunityGateway implements CommunityGateway {
         id: String(category.id ?? ""),
         name: text(category.name, "Community"),
         description: plainText(category.description_text ?? category.description) || null,
-        topicCount: numeric(category.topic_count),
+        topicCount: null,
       };
     }).filter((category) => category.id);
     return { categories };
   }
 
   async listTopics(_identity: CommunityIdentity, query: z.infer<typeof listTopicsQuery>, scope: CommunityScope) {
-    const { payload } = await this.request(`/latest.json?page=${query.page - 1}`);
+    const { payload } = await this.request(`/tag/${scope}/l/latest.json?page=${query.page - 1}`, { allowStatuses: [404] });
     let topics = list(record(payload.topic_list).topics)
       .filter((topic) => topicMatchesScope(topic, scope))
       .map(topicSummary)
@@ -243,11 +245,42 @@ export class DiscourseCommunityGateway implements CommunityGateway {
     return topicSummary(response.payload);
   }
 
+  private async ensureScopeTag(scope: CommunityScope): Promise<void> {
+    const tagPath = `/tag/${scope}.json`;
+    const current = await this.request(tagPath, { allowStatuses: [404] });
+    if (current.status !== 404) return;
+
+    // Only provision the two platform-owned tags, using the integration's
+    // staff identity. The subsequent topic is still created as its author.
+    this.tagSetup ??= this.createScopeTags().finally(() => { this.tagSetup = undefined; });
+    await this.tagSetup;
+    const confirmed = await this.request(tagPath, { allowStatuses: [404] });
+    if (confirmed.status === 404) throw new IntegrationUnavailableError("discourse_scope_tag_unavailable");
+  }
+
+  private async createScopeTags(): Promise<void> {
+    const name = "Suncoast environments";
+    const groupPath = "/tag_groups.json";
+    const { payload } = await this.request(groupPath);
+    const group = list(payload.tag_groups).map(record).find((item) => item.name === name);
+    const existingTags = [...list(group?.tag_names), ...list(group?.tags)]
+      .map((value) => text(value, text(record(value).name))).filter(Boolean);
+    const tag_names = [...new Set([...existingTags, "preview", "production"])];
+    const groupId = group?.id == null ? null : encodeURIComponent(String(group.id));
+    await this.request(groupId ? `/tag_groups/${groupId}.json` : groupPath, {
+      method: groupId ? "PUT" : "POST",
+      body: { tag_group: { name, tag_names, one_per_topic: true } },
+      // A concurrent rollout replica may have created the group already.
+      allowStatuses: groupId ? [] : [409, 422],
+    });
+  }
+
   async createTopic(identity: CommunityIdentity, input: z.infer<typeof createTopicInput>, idempotencyKey: string, scope: CommunityScope) {
     const username = await this.mappedUsername(identity);
     const externalId = topicExternalId(identity, idempotencyKey, scope);
     const existing = await this.topicByExternalId(externalId, scope);
     if (existing) return { topic: existing };
+    await this.ensureScopeTag(scope);
 
     const { payload } = await this.request("/posts.json", {
       method: "POST",
@@ -257,7 +290,7 @@ export class DiscourseCommunityGateway implements CommunityGateway {
         raw: input.body,
         category: Number(input.categoryId),
         external_id: externalId,
-        ...(scope === "preview" ? { tags: ["preview"] } : {}),
+        tags: [scope],
       },
     });
     const topicId = String(payload.topic_id ?? record(payload.topic).id ?? "");
