@@ -9,7 +9,7 @@ export type CommunityIdentity = {
 };
 export type CommunityScope = "preview" | "production";
 
-export type CommunityCategory = { id: string; name: string; description: string | null; topicCount: number };
+export type CommunityCategory = { id: string; name: string; description: string | null; topicCount: number | null };
 export type CommunityTopicSummary = { id: string; title: string; excerpt: string; categoryId: string; replyCount: number; updatedAt: string };
 export type CommunityPost = { id: string; authorName: string; bodyHtml: string; createdAt: string; updatedAt: string | null };
 export type CommunityTopic = CommunityTopicSummary & { posts: CommunityPost[] };
