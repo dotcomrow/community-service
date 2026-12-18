@@ -220,3 +220,27 @@ test("provisions the environment tags before creating a topic if the production 
   assert.deepEqual(writes[0]?.body, { tag_group: { name: "Suncoast environments", tag_names: ["preview", "production"], one_per_topic: true } });
   assert.equal(writes[1]?.path, "/posts.json");
 });
+
+test("keeps the Staff feedback inbox out of Community in both environments", async () => {
+  const privateTopics = [
+    { id: 40, category_id: 3, tags: ["signal", "preview"] },
+    { id: 41, category_id: 3, tags: ["signal", "production"] },
+  ];
+  const feed = { topic_list: { topics: privateTopics } };
+  const { instance, requests } = gateway({
+    "/categories.json?include_subcategories=true": { category_list: { categories: [{ id: 3, name: "Staff" }] } },
+    "/tag/preview/l/latest.json?page=0": feed,
+    "/tag/production/l/latest.json?page=0": feed,
+    "/t/40.json": privateTopics[0],
+    "/t/41.json": privateTopics[1],
+  });
+
+  for (const [scope, id] of [["preview", "40"], ["production", "41"]] as const) {
+    assert.deepEqual((await instance.listCategories(identity, scope)).categories, []);
+    assert.deepEqual((await instance.listTopics(identity, { page: 1 }, scope)).topics, []);
+    await assert.rejects(() => instance.getTopic(identity, id, scope), /community_topic_not_found/);
+    await assert.rejects(() => instance.createReply(identity, id, { body: "A private-topic reply" }, "reply-key", scope), /community_topic_not_found/);
+    await assert.rejects(() => instance.createTopic(identity, { categoryId: "3", title: "A test title", body: "A sufficiently long message." }, "topic-key", scope), /community_topic_not_found/);
+  }
+  assert(requests.every((request) => request.method === "GET"));
+});

@@ -56,9 +56,16 @@ function topicTagNames(value: unknown): string[] {
     .filter(Boolean);
 }
 
+// The integration reads as staff. Keep the Staff feedback inbox out of Community.
+const STAFF_CATEGORY_ID = "3";
+
+function isStaffTopic(value: unknown): boolean {
+  return String(record(value).category_id ?? "") === STAFF_CATEGORY_ID;
+}
+
 function topicMatchesScope(value: unknown, scope: CommunityScope): boolean {
   const tags = topicTagNames(value);
-  return tags.includes(scope) && !tags.includes(scope === "preview" ? "production" : "preview");
+  return !isStaffTopic(value) && tags.includes(scope) && !tags.includes(scope === "preview" ? "production" : "preview");
 }
 
 function communityPost(value: unknown): CommunityPost {
@@ -145,7 +152,7 @@ export class DiscourseCommunityGateway implements CommunityGateway {
         description: plainText(category.description_text ?? category.description) || null,
         topicCount: null,
       };
-    }).filter((category) => category.id);
+    }).filter((category) => category.id && category.id !== STAFF_CATEGORY_ID);
     return { categories };
   }
 
@@ -276,6 +283,7 @@ export class DiscourseCommunityGateway implements CommunityGateway {
   }
 
   async createTopic(identity: CommunityIdentity, input: z.infer<typeof createTopicInput>, idempotencyKey: string, scope: CommunityScope) {
+    if (String(Number(input.categoryId)) === STAFF_CATEGORY_ID) throw new CommunityNotFoundError();
     const username = await this.mappedUsername(identity);
     const externalId = topicExternalId(identity, idempotencyKey, scope);
     const existing = await this.topicByExternalId(externalId, scope);
